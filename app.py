@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import io
 import os
 import streamlit.components.v1 as components
 
@@ -118,7 +119,7 @@ def carregar_dados(assinatura):
 # ==========================================
 # 2. Motor de Regras de Negócio (ETL)
 # ==========================================
-def processar_kpis(df_fato_base, df_meta_base, df_dim_atual, visao):
+def processar_kpis(df_fato_base, df_meta_base, df_dim_atual, visao, diagnostico=True):
     if visao == "RCA":
         origens_validas = ['FORÇA DE VENDAS', 'OPERADOR LOGÍSTICO', 'E-COMMERCE', 'PEDIDO ELETRÔNICO', 'TELEMARKETING']
         chave = 'cod_rca'
@@ -161,11 +162,12 @@ def processar_kpis(df_fato_base, df_meta_base, df_dim_atual, visao):
     meta_agg = df_meta_atual.groupby([chave, 'data'])['valor_meta'].sum().reset_index()
 
     #Diagnóstico ###################################################################################################
-    with st.expander(f"🛠️ AUTO-DIAGNÓSTICO: (Visão: {visao})", expanded=False):
-        if df_fato_base.empty: st.error("❌ ERRO 0: Filtro de Mês vazio.")
-        elif fat_filtrado.empty: st.error("❌ ERRO 1: Origem/Filtro não bateu.")
-        else:
-            st.success("✅ Diagnóstico estrutural OK. Dados em processamento.")
+    if diagnostico:
+        with st.expander(f"🛠️ AUTO-DIAGNÓSTICO: (Visão: {visao})", expanded=False):
+            if df_fato_base.empty: st.error("❌ ERRO 0: Filtro de Mês vazio.")
+            elif fat_filtrado.empty: st.error("❌ ERRO 1: Origem/Filtro não bateu.")
+            else:
+                st.success("✅ Diagnóstico estrutural OK. Dados em processamento.")
 
     df_kpi = pd.merge(meta_agg, fat_agg, on=[chave, 'data'], how='left')
     df_kpi['valor_realizado'] = df_kpi['valor_realizado'].fillna(0)
@@ -181,8 +183,147 @@ def processar_kpis(df_fato_base, df_meta_base, df_dim_atual, visao):
     df_kpi['nome_entidade'] = df_kpi[nome_col]
     df_kpi['filial_kpi'] = df_kpi['cod_filial'] if visao == "RCA" else df_kpi['filial']
     df_kpi = df_kpi.sort_values(by=['nome_entidade', 'data'])
-    
+
     return df_kpi
+
+
+def preparar_dim_televendas(df_televendas, df_meta_base):
+    """Dimensão de Televendas com a filial vinda da planilha de meta ativa.
+
+    A filial passa a seguir o cadastro feito diretamente na planilha de meta
+    (cod_filial), que é a fonte mais atualizada. A dim_televendas pode estar
+    desatualizada para alguns operadores (sua filial só é usada como fallback,
+    quando o operador não tem meta).
+    """
+    df_dim = df_televendas.copy()
+    if 'cod_filial' in df_meta_base.columns:
+        mapa_filial_meta = (
+            df_meta_base[['cod_televenda', 'cod_filial']]
+            .dropna()
+            .drop_duplicates(subset='cod_televenda')
+            .set_index('cod_televenda')['cod_filial']
+        )
+        df_dim['filial'] = (
+            df_dim['cod_televenda'].map(mapa_filial_meta).fillna(df_dim['filial']).astype(int)
+        )
+    return df_dim
+
+
+# ==========================================
+# 2.1 Exportação para Excel
+# ==========================================
+CARGOS_ORDEM = ["RCA", "Supervisor", "Televendas", "Supervisor Televendas"]
+
+
+def _formatar_filial(valor):
+    try:
+        return str(int(float(valor)))
+    except (ValueError, TypeError):
+        return str(valor)
+
+
+def _acumular(df_kpi, coluna_nome, coluna_filial, cargo):
+    """Consolida meta/faturamento por entidade, já no layout da planilha.
+
+    A filial de quem atende várias filiais (ex.: supervisores) sai como a
+    lista das filiais dos seus subordinados, separadas por vírgula.
+    """
+    df = df_kpi.groupby(coluna_nome).agg(
+        meta=('valor_meta', 'sum'),
+        faturamento=('valor_realizado', 'sum'),
+        filial=(coluna_filial, lambda s: ", ".join(sorted({_formatar_filial(v) for v in s.dropna()}, key=lambda f: (len(f), f)))),
+    ).reset_index().rename(columns={coluna_nome: 'nome'})
+    # Filial única vai como número (evita o aviso "número armazenado como texto" no Excel)
+    df['filial'] = df['filial'].map(lambda f: int(f) if f.isdigit() else f)
+    df['atingimento'] = (df['faturamento'] / df['meta']).where(df['meta'] > 0, 0)
+    df = df.sort_values(by='atingimento', ascending=False).reset_index(drop=True)
+    df['posicao'] = df.index + 1
+    df['cargo'] = cargo
+    return df
+
+
+def _montar_tabela_export(indicador, dados, filiais, meses):
+    """Ranking acumulado de RCAs, Supervisores e Televendas para um indicador,
+    aplicando os mesmos filtros de Filial e Mês do dashboard."""
+    (df_fat, df_meta, df_rca, _, df_supervisor, df_meta_tv, df_televendas,
+     df_marcas_meta, df_marcas_realizado, df_marcas_meta_tv) = dados
+
+    if indicador == "FATURAMENTO":
+        df_fato, df_meta_rca, df_meta_tele = df_fat, df_meta, df_meta_tv
+    else:
+        df_fato, df_meta_rca, df_meta_tele = df_marcas_realizado, df_marcas_meta, df_marcas_meta_tv
+
+    dim_tv = preparar_dim_televendas(df_televendas, df_meta_tele)
+
+    if meses:
+        df_fato = df_fato[df_fato['data'].astype(str).isin(meses)]
+        df_meta_rca = df_meta_rca[df_meta_rca['data'].astype(str).isin(meses)]
+        df_meta_tele = df_meta_tele[df_meta_tele['data'].astype(str).isin(meses)]
+
+    dim_rca = df_rca
+    if filiais:
+        dim_rca = dim_rca[dim_rca['cod_filial'].isin(filiais)]
+        dim_tv = dim_tv[dim_tv['filial'].isin(filiais)]
+
+    partes = []
+
+    # RCAs e seus Supervisores
+    kpi_rca = processar_kpis(df_fato, df_meta_rca, dim_rca, "RCA", diagnostico=False)
+    if not kpi_rca.empty:
+        partes.append(_acumular(kpi_rca, 'nome_entidade', 'filial_kpi', "RCA"))
+        kpi_sup = pd.merge(kpi_rca, df_supervisor[['cod_supervisor', 'nm_supervisor']], on='cod_supervisor', how='left')
+        kpi_sup['nm_supervisor'] = kpi_sup['nm_supervisor'].fillna('SEM SUPERVISOR')
+        partes.append(_acumular(kpi_sup, 'nm_supervisor', 'filial_kpi', "Supervisor"))
+
+    # Televendas e sua Supervisão (mesmo mapeamento usado na aba "Ranking de Supervisão")
+    kpi_tv = processar_kpis(df_fato, df_meta_tele, dim_tv, "TELEVENDAS", diagnostico=False)
+    if not kpi_tv.empty:
+        partes.append(_acumular(kpi_tv, 'nome_entidade', 'filial_kpi', "Televendas"))
+        dim_sup_tv = df_meta_tv[['cod_televenda', 'nome_supervisao']].drop_duplicates(subset='cod_televenda')
+        kpi_sup_tv = pd.merge(kpi_tv, dim_sup_tv, on='cod_televenda', how='left')
+        kpi_sup_tv['nome_supervisao'] = kpi_sup_tv['nome_supervisao'].fillna('SEM SUPERVISÃO')
+        partes.append(_acumular(kpi_sup_tv, 'nome_supervisao', 'filial_kpi', "Supervisor Televendas"))
+
+    colunas = ['posicao', 'filial', 'nome', 'meta', 'faturamento', 'atingimento', 'cargo']
+    if not partes:
+        return pd.DataFrame(columns=colunas)
+    return pd.concat(partes, ignore_index=True)[colunas]
+
+
+@st.cache_data(show_spinner="Gerando planilha...")
+def gerar_excel_export(assinatura, filiais, meses):
+    """Bytes de um .xlsx com uma aba por indicador (Faturamento Geral e
+    Marcas Exclusivas). Em cache por arquivos de dados + filtros, para não
+    recalcular a cada interação com o dashboard."""
+    dados = carregar_dados(assinatura)
+    filiais, meses = list(filiais), list(meses)
+
+    cabecalhos = ['Posição', 'Filial', 'Nome', 'Meta', 'Faturamento', 'Atingimento', 'Cargo']
+    larguras = [10, 14, 42, 18, 18, 14, 22]
+
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine='xlsxwriter') as writer:
+        wb = writer.book
+        fmt_cabecalho = wb.add_format({'bold': True, 'bg_color': '#1F2937', 'font_color': '#FFFFFF', 'border': 1})
+        fmt_moeda = wb.add_format({'num_format': '"R$" #,##0.00'})
+        fmt_pct = wb.add_format({'num_format': '0.0%'})
+        fmt_centro = wb.add_format({'align': 'center'})
+
+        for indicador, nome_aba in [("FATURAMENTO", "Faturamento Geral"), ("MARCAS", "Marcas Exclusivas")]:
+            df = _montar_tabela_export(indicador, dados, filiais, meses)
+            df.columns = cabecalhos
+            df.to_excel(writer, sheet_name=nome_aba, index=False)
+
+            ws = writer.sheets[nome_aba]
+            for i, (titulo, largura) in enumerate(zip(cabecalhos, larguras)):
+                ws.write(0, i, titulo, fmt_cabecalho)
+                formato = {'Meta': fmt_moeda, 'Faturamento': fmt_moeda, 'Atingimento': fmt_pct,
+                           'Posição': fmt_centro, 'Filial': fmt_centro}.get(titulo)
+                ws.set_column(i, i, largura, formato)
+            ws.freeze_panes(1, 0)
+            ws.autofilter(0, 0, max(len(df), 1), len(cabecalhos) - 1)
+
+    return buffer.getvalue()
 
 # ==========================================
 # 3. Motores de Renderização HTML/CSS
@@ -483,22 +624,7 @@ def main():
         with col_f2: meses_selecionados = st.multiselect("📅 Mês", lista_meses, key="filtro_mes")
         with col_f3: tvs_selecionados = st.multiselect("🎧 Operador de Televendas", sorted(df_televendas['nm_televenda'].dropna().unique().tolist()), key="filtro_operador_televendas")
             
-        df_dim_filtrada = df_televendas.copy()
-
-        # Para Televendas, a filial passa a seguir o cadastro feito diretamente
-        # na planilha de meta ativa (cod_filial), que é a fonte mais atualizada.
-        # A dim_televendas pode estar desatualizada para alguns operadores
-        # (sua filial só é usada como fallback, quando o operador não tem meta).
-        if 'cod_filial' in df_meta_base.columns:
-            mapa_filial_meta = (
-                df_meta_base[['cod_televenda', 'cod_filial']]
-                .dropna()
-                .drop_duplicates(subset='cod_televenda')
-                .set_index('cod_televenda')['cod_filial']
-            )
-            df_dim_filtrada['filial'] = (
-                df_dim_filtrada['cod_televenda'].map(mapa_filial_meta).fillna(df_dim_filtrada['filial']).astype(int)
-            )
+        df_dim_filtrada = preparar_dim_televendas(df_televendas, df_meta_base)
 
         if filiais_selecionadas: df_dim_filtrada = df_dim_filtrada[df_dim_filtrada['filial'].isin(filiais_selecionadas)]
         if tvs_selecionados: df_dim_filtrada = df_dim_filtrada[df_dim_filtrada['nm_televenda'].isin(tvs_selecionados)]
@@ -508,6 +634,20 @@ def main():
     if meses_selecionados:
         df_fato_filtrado = df_fato_filtrado[df_fato_filtrado['data'].astype(str).isin(meses_selecionados)]
         df_meta_atual = df_meta_atual[df_meta_atual['data'].astype(str).isin(meses_selecionados)]
+
+    # ------------------ EXPORTAÇÃO EXCEL ------------------
+    col_exp, col_exp_info = st.columns([1, 3])
+    with col_exp:
+        st.download_button(
+            "📥 Baixar planilha Excel",
+            data=gerar_excel_export(_assinatura_arquivos_dados(), tuple(filiais_selecionadas), tuple(meses_selecionados)),
+            file_name="ranking_metas.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+    with col_exp_info:
+        st.caption("Abas **Faturamento Geral** e **Marcas Exclusivas**, com RCAs, Televendas e Supervisores. "
+                   "Considera os filtros de Filial e Mês selecionados.")
 
     st.markdown("---")
 
